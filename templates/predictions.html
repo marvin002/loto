@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>预测与购买记录</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+<main class="container py-4">
+    <a href="{{ url_for('index') }}">返回开奖看板</a>
+    <h1 class="h3 mt-2 mb-3">预测与购买记录</h1>
+    <form class="d-flex flex-wrap align-items-center gap-2 mb-3" method="get">
+        <input type="hidden" name="view" value="{{ view }}">
+        <label for="game">彩种</label>
+        <select class="form-select w-auto" id="game" name="type">
+            {% for key, label in loto_display_names.items() %}
+            <option value="{{ key }}" {% if key == code %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+        </select>
+        <button class="btn btn-outline-secondary">切换</button>
+        {% if code == 'SSQ' %}<a href="{{ url_for('ssq_backtest_page') }}" class="btn btn-outline-secondary">双色球模型回测</a>{% endif %}
+    </form>
+    <nav class="nav nav-tabs mb-3" aria-label="组合页面">
+        {% for key, label in [('recommendation', '推荐组合'), ('purchase', '实际购买记录'), ('results', '开奖核对')] %}
+        <a class="nav-link {% if view == key %}active{% endif %}" {% if view == key %}aria-current="page"{% endif %}
+           href="{{ url_for('predictions', type=code, view=key) }}">{{ label }}</a>
+        {% endfor %}
+    </nav>
+    {% for category, message in get_flashed_messages(with_categories=true) %}
+    <p role="status" class="alert alert-{{ category }}">{{ message }}</p>
+    {% endfor %}
+
+    {% if view != 'results' %}
+    <section class="card card-body mb-3">
+        <h2 class="h5">{{ '生成并保存推荐组合' if view == 'recommendation' else '登记实际购买组合' }}</h2>
+        <p class="small text-body-secondary">{% if view == 'recommendation' %}请核对目标期号。模型和频率用于调整生成权重，各合法单式号码的理论中奖概率仍按彩种规则计算。{% else %}请按票面期号录入，每行一组。购买时间按日本时间登记，可留空。{% endif %}</p>
+        <form method="post" action="{{ url_for('save_prediction', view=view) }}" id="combination-form" class="row g-3">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="type" value="{{ code }}">
+            <input type="hidden" name="request_id" value="{{ request_id }}">
+            <div class="col-md-3"><label class="form-label" for="issue">目标期号</label>
+                <input class="form-control" id="issue" name="issue" inputmode="numeric" pattern="[0-9]+" maxlength="9" required value="{{ next_issue or '' }}"></div>
+            <div class="col-md-3"><label class="form-label" for="play">玩法</label>
+                <select class="form-select" id="play" name="play">{% for play in plays %}<option value="{{ play }}">{{ labels[play] }}</option>{% endfor %}</select></div>
+            {% if view == 'recommendation' %}
+            <div class="col-md-3"><label class="form-label" for="method">组合方法</label>
+                <select class="form-select" id="method" name="method">{% for key, label in methods.items() %}<option value="{{ key }}" {% if key == 'random' %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+            <div class="col-md-3"><label class="form-label" for="count">组数</label><input class="form-control" type="number" min="1" max="20" id="count" name="count" value="5" required></div>
+            <fieldset class="col-12">
+                <legend class="h6 mb-2">选号条件</legend>
+                <div class="row g-2">
+                    {% if game_config.preserve_order %}
+                    <div class="col-md-5">
+                        <label for="fixed-digits" class="form-label">固定数字位置</label>
+                        <input id="fixed-digits" name="digits" class="form-control" maxlength="{{ game_config.main_count }}" placeholder="{{ '0?5' if code == 'NUMBER3' else '0?5?' }}">
+                        <p id="digit-help" class="form-text mb-0">用问号表示待补齐的位置。留空可补齐所有位置。</p>
+                    </div>
+                    {% else %}
+                    <div class="col-md-4"><label for="fixed" class="form-label">手动必选{{ '红球' if code == 'SSQ' else '号码' }}</label>
+                        <input id="fixed" name="fixed" class="form-control" maxlength="80" placeholder="例如 03 18">
+                    </div>
+                    <div class="col-md-3"><label for="auto-fixed" class="form-label">自动推荐必选号数</label>
+                        <input type="number" id="auto-fixed" name="auto_fixed" class="form-control" min="0" max="{{ game_config.main_count }}" value="0">
+                    </div>
+                    <div class="col-md-{{ 3 if code == 'SSQ' else 5 }}"><label for="candidate-pool" class="form-label">候选范围</label>
+                        <input id="candidate-pool" name="pool" class="form-control" maxlength="150" placeholder="留空使用全部号码">
+                    </div>
+                    {% if code == 'SSQ' %}
+                    <div class="col-md-2"><label for="fixed-blue" class="form-label">固定蓝球</label>
+                        <input id="fixed-blue" name="blue" class="form-control" inputmode="numeric" maxlength="2" placeholder="可留空">
+                    </div>
+                    {% endif %}
+                    <p class="form-text mb-0">必选号每组保留。自动必选号和其他待补号码从候选范围内选出，可用空格或逗号分隔。</p>
+                    {% endif %}
+                </div>
+                <div class="form-check mt-2">
+                    <input class="form-check-input" type="checkbox" id="spread" name="spread" value="1">
+                    <label class="form-check-label" for="spread">分散组合，减少非必选号在各组重复</label>
+                </div>
+            </fieldset>
+            {% else %}
+            <div class="col-md-3"><label class="form-label" for="quantity">每组口数</label><input class="form-control" type="number" min="1" max="{{ 99 if code == 'SSQ' else 10 }}" id="quantity" name="quantity" value="1" required></div>
+            <div class="col-md-3"><label class="form-label" for="purchased-at">购买时间</label><input class="form-control" id="purchased-at" name="purchased_at" type="datetime-local"></div>
+            <div class="col-12"><label class="form-label" for="combinations">号码</label>
+                <textarea class="form-control font-monospace" id="combinations" name="combinations" rows="4" maxlength="2000" required
+                    placeholder="{{ '例如 01 03 05 15 21 22 + 08' if code == 'SSQ' else ('例如 012，末两位玩法只填两位' if code == 'NUMBER3' else ('例如 0123' if code == 'NUMBER4' else '用空格分隔主号码')) }}"></textarea></div>
+            {% endif %}
+            <div class="col-12 d-flex flex-wrap align-items-center gap-3">
+                <button type="submit" class="btn btn-primary">{{ '生成并保存' if view == 'recommendation' else '保存购买记录' }}</button>
+                <small id="combination-cost" aria-live="polite">每注 {{ price }} {{ currency }}</small>
+            </div>
+        </form>
+    </section>
+    {% endif %}
+
+    <h2 class="h5">{{ '开奖记录核对' if view == 'results' else '已保存的组合' }}</h2>
+    {% for item in entries %}
+    <section class="card mb-3">
+        <div class="card-header">
+            <strong>第 {{ item.draw_seq }} 期 · {{ '推荐组合' if item.source == 'recommendation' else '实际购买' }}</strong>
+            <span class="text-body-secondary"> · {{ labels[item.play] }}{% if item.method %} · {{ methods[item.method] }}{% endif %}</span>
+            <div class="small">每组 {{ item.quantity }} 注 · {{ '估算成本' if item.source == 'recommendation' else '登记成本' }} {{ '{:,}'.format(item.cost) }} {{ currency }}
+            {% if item.cutoff %} · 生成时本地开奖截至第 {{ item.cutoff }} 期{% endif %}
+            {% if item.purchased_at %} · 购买时间 {{ item.purchased_at[:16]|replace('T', ' ') }}{% endif %}
+            · 记录时间 {{ item.recorded_at[:16]|replace('T', ' ') }}（日本时间）</div>
+            {% if item.selection %}
+            <div class="small text-body-secondary">
+                {% if item.selection.fixed %}手动必选号 {{ item.selection.fixed | join('、') }} · {% endif %}
+                {% if item.selection.auto_selected %}自动必选号 {{ item.selection.auto_selected | join('、') }} · {% endif %}
+                {% if item.selection.pool %}候选范围 {{ item.selection.pool | join('、') }} · {% endif %}
+                {% if item.selection.blue %}固定蓝球 {{ item.selection.blue }} · {% endif %}
+                {% if item.selection.digits %}固定位置 {{ item.selection.digits }} · {% endif %}
+                {{ '分散组合' if item.selection.spread else '' }}
+            </div>
+            {% endif %}
+        </div>
+        <div class="table-responsive"><table class="table table-sm mb-0">
+            <thead><tr><th scope="col">组合号码</th><th scope="col">命中情况</th><th scope="col">奖级或状态</th><th scope="col">奖金</th></tr></thead>
+            <tbody>{% for row in item.rows %}
+                <tr><th scope="row" class="font-monospace text-nowrap">{{ row.numbers }}</th><td>{{ row.hits }}</td><td>{{ row.status }}</td><td>{{ '{:,}'.format(row.prize) ~ ' ' ~ currency if row.prize is not none else '—' }}</td></tr>
+            {% endfor %}</tbody>
+        </table></div>
+    </section>
+    {% else %}<p class="text-body-secondary">暂无已保存记录。</p>{% endfor %}
+    {% if pages > 1 %}
+    <nav class="d-flex gap-3" aria-label="组合记录分页">
+        {% if page > 1 %}<a href="{{ url_for('predictions', type=code, view=view, page=page-1) }}">上一页</a>{% endif %}
+        <span>第 {{ page }} / {{ pages }} 页</span>
+        {% if page < pages %}<a href="{{ url_for('predictions', type=code, view=view, page=page+1) }}">下一页</a>{% endif %}
+    </nav>
+    {% endif %}
+</main>
+{% if view != 'results' %}
+<script>
+const form = document.getElementById('combination-form');
+const cost = document.getElementById('combination-cost');
+const price = {{ price }};
+const currency = {{ currency | tojson }};
+function updateCost() {
+    const count = form.elements.count ? Number(form.elements.count.value)
+        : form.elements.combinations.value.split(/\r?\n/).filter(line => line.trim()).length;
+    const quantity = form.elements.quantity ? Number(form.elements.quantity.value) : 1;
+    cost.textContent = '每注 ' + price + ' ' + currency + ' · 合计 ' + new Intl.NumberFormat('zh-CN').format(count * quantity * price) + ' ' + currency;
+}
+const fixedDigits = document.getElementById('fixed-digits');
+if (fixedDigits) {
+    const digitWidth = {{ game_config.main_count }};
+    const updateDigits = () => {
+        fixedDigits.maxLength = form.elements.play.value === 'mini' ? 2 : digitWidth;
+        fixedDigits.placeholder = fixedDigits.maxLength === 2 ? '0?' : fixedDigits.maxLength === 3 ? '0?5' : '0?5?';
+        document.getElementById('digit-help').textContent =
+            '填写 ' + fixedDigits.maxLength + ' 位，用问号表示待补齐的位置。留空可补齐所有位置。';
+    };
+    form.elements.play.addEventListener('change', updateDigits);
+    updateDigits();
+}
+form.addEventListener('input', updateCost);
+updateCost();
+</script>
+{% endif %}
+</body>
+</html>

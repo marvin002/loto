@@ -1,0 +1,792 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta name="csrf-token" content="{{ csrf_token }}">
+    <meta charset="UTF-8">
+    <title>彩票开奖与指标分析看板</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { background-color: #f5f7fa; }
+        .ball {
+            display: inline-flex; align-items: center; justify-content: center;
+            width: 38px; height: 38px; border-radius: 50%;
+            background: #0d6efd; color: #fff; font-weight: bold; margin-right: 6px;
+        }
+        .ball-bonus { background: #dc3545; }
+        .ball-red { background: #dc3545; }
+        .ball-blue { background: #0d6efd; }
+    </style>
+</head>
+<body>
+<nav class="navbar navbar-dark bg-dark px-4">
+    <a class="navbar-brand fw-bold" href="/">🎱 彩票开奖与指标看板</a>
+    <div class="d-flex align-items-center gap-3">
+        <a href="{{ url_for('predictions') }}" class="btn btn-sm btn-outline-light">预测与购买记录</a>
+        <span class="text-white small">当前用户：{{ username }}（{{ role_names.get(role, "未知角色") }}）</span>
+        {% if role == 'admin' %}
+        <a href="/admin/loto" class="btn btn-sm btn-warning">管理员页面（彩票更新）</a>
+        {% endif %}
+        <form action="/logout" method="POST"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-sm btn-outline-light">退出</button></form>
+    </div>
+</nav>
+
+<div class="container my-4">
+    <!-- 彩种切换与统计窗口选择 -->
+    <div class="card shadow-sm mb-4">
+        <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-3">
+            <div class="btn-group flex-wrap" id="loto-type-group">
+                {% for t in loto_types %}
+                <button type="button" class="btn btn-outline-primary {% if loop.first %}active{% endif %}"
+                        data-type="{{ t.code }}" onclick="selectLotoType('{{ t.code }}', this)">
+                    {{ loto_display_names[t.code] }}
+                </button>
+                {% endfor %}
+            </div>
+            <form id="metrics-window-form" class="d-flex flex-wrap align-items-center gap-2">
+                <label for="window-input" class="small fw-bold mb-0">指标统计期数</label>
+                <input id="window-input" class="form-control form-control-sm" style="width: 7rem;"
+                       type="text" inputmode="numeric" pattern="0*[1-9][0-9]*" required value="30"
+                       title="请输入正整数" aria-describedby="metrics-window-hint">
+                <button type="submit" class="btn btn-sm btn-primary">刷新数据</button>
+                <small id="metrics-window-hint" class="text-muted" aria-live="polite"></small>
+            </form>
+        </div>
+    </div>
+
+    <!-- 1. 最近一期开奖结果 -->
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-white fw-bold">📌 最近一期开奖结果</div>
+        <div class="card-body" id="latest-draw-box">加载中...</div>
+    </div>
+
+    <!-- 1.1 最近一期中奖信息 -->
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-white fw-bold">🏆 最近一期中奖信息（中奖注数与单注奖金）</div>
+        <div class="card-body p-0" id="latest-prize-box">
+            <div class="p-3 text-muted">加载中...</div>
+        </div>
+    </div>
+
+    <!-- 2. 常用彩票指标 -->
+    <div class="row g-3 mb-4" id="metrics-summary-row"></div>
+
+    <div class="row g-3 mb-4">
+        <div class="col-md-6">
+            <div class="card shadow-sm h-100">
+                <div class="card-header bg-white fw-bold">🔥 热号前六名（样本内出现次数）</div>
+                <div class="card-body" id="hot-box">加载中...</div>
+            </div>
+        </div>
+        <div class="col-md-6">
+            <div class="card shadow-sm h-100">
+                <div class="card-header bg-white fw-bold">❄️ 冷号前六名（当前遗漏期数）</div>
+                <div class="card-body" id="cold-box">加载中...</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-4">
+        <div class="col-md-6">
+            <div class="card shadow-sm">
+                <div class="card-header bg-white fw-bold">⚖️ 奇偶比分布</div>
+                <div class="card-body" id="odd-even-box">加载中...</div>
+            </div>
+        </div>
+        <div class="col-md-6">
+            <div class="card shadow-sm">
+                <div class="card-header bg-white fw-bold">📏 大小比分布<span id="big-small-threshold"></span></div>
+                <div class="card-body" id="big-small-box">加载中...</div>
+            </div>
+        </div>
+    </div>
+
+    <section class="card shadow-sm mb-4">
+        <h2 class="h6 card-header bg-white fw-bold mb-0">出现回数分析</h2>
+        <div class="card-body">
+            <p class="small text-muted mb-2" id="appearance-scope"></p>
+            <div class="row g-3">
+                {% for key, title in [('main', '主号码'), ('bonus', '特别号')] %}
+                <div id="appearance-{{ key }}-panel" class="col-12" {% if key == 'bonus' %}hidden{% endif %}>
+                    <h3 id="appearance-{{ key }}-heading" class="h6">{{ title }}</h3>
+                    <div class="table-responsive border rounded" style="max-height: 18rem;"
+                         tabindex="0" aria-labelledby="appearance-{{ key }}-heading">
+                        <table class="table table-sm mb-0 text-nowrap">
+                            <thead class="table-light sticky-top">
+                                <tr>
+                                    <th scope="col">号码</th><th scope="col">当前遗漏</th><th scope="col">当前出现</th>
+                                    <th scope="col">历史最长遗漏</th><th scope="col">历史最长出现</th>
+                                </tr>
+                            </thead>
+                            <tbody id="appearance-{{ key }}-rows"></tbody>
+                        </table>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+    </section>
+
+    <div id="loto-patterns" class="row g-3 mb-4" hidden>
+        <div class="col-md-6">
+            <div class="card shadow-sm h-100">
+                <div class="card-header bg-white fw-bold">连号对数分布</div>
+                <div class="card-body">
+                    <p class="small text-muted mb-2">同一组内相邻号码每对计一次，例如 01、02、03 共计 2 对。</p>
+                    <div id="consecutive-pairs-box"></div>
+                </div>
+            </div>
+        </div>
+        <div class="col-md-6">
+            <div class="card shadow-sm h-100">
+                <div class="card-header bg-white fw-bold">与上期重号分布</div>
+                <div class="card-body">
+                    <p id="overlap-scope" class="small text-muted mb-2"></p>
+                    <div id="previous-overlap-box"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <section id="numbers-patterns" class="card shadow-sm mb-4" hidden>
+        <div class="card-header bg-white fw-bold">重复数字分布</div>
+        <div class="card-body" id="digit-repeat-box"></div>
+    </section>
+
+    <section id="numbers-order" class="card shadow-sm mb-4" hidden>
+        <div class="card-header bg-white fw-bold">数字排列顺序</div>
+        <div class="card-body">
+            <p class="small text-muted mb-2">允许相邻数字相等。全相同同时计入由小到大和由大到小，占比之和可能超过 100%。</p>
+            <div id="digit-order-box"></div>
+        </div>
+    </section>
+
+    <section id="loto-frequency-section" class="card shadow-sm mb-4" hidden>
+        <h2 class="h6 card-header bg-white fw-bold mb-0" id="loto-frequency-title">主号码与特别号出现次数排行榜</h2>
+        <div class="card-body">
+            <p id="loto-frequency-scope" class="small text-muted mb-3"></p>
+            <div class="row g-3">
+                {% for key, title in [('most', '常见数字'), ('least', '不常见数字')] %}
+                <div class="col-md-6">
+                    <h3 class="h6">{{ title }}</h3>
+                    <div class="table-responsive border rounded" style="max-height: 20rem;"
+                         tabindex="0" aria-label="{{ title }}排行榜">
+                        <table class="table table-sm mb-0">
+                            <thead class="table-light sticky-top">
+                                <tr>
+                                    <th scope="col">排名</th><th scope="col" data-frequency-label="main">主号码</th><th scope="col">次数</th>
+                                    <th scope="col" class="border-start">排名</th><th scope="col" data-frequency-label="bonus">特别号</th><th scope="col">次数</th>
+                                </tr>
+                            </thead>
+                            <tbody id="loto-frequency-{{ key }}"></tbody>
+                        </table>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+    </section>
+
+    <section id="digit-position-section" class="card shadow-sm mb-4" hidden>
+        <h2 class="h6 card-header bg-white fw-bold mb-0">常见数字排行榜</h2>
+        <div class="card-body">
+            <p class="small text-muted mb-3">按开奖号码从左到右逐位排名。当前样本使用上方设置的统计期数。</p>
+            <h3 class="h6">当前样本</h3>
+            <div id="digit-position-sample"></div>
+            <details class="mt-3">
+                <summary class="fw-bold">全部历史</summary>
+                <div id="digit-position-history" class="mt-2"></div>
+            </details>
+        </div>
+    </section>
+
+    <section id="numbers-search-section" class="card shadow-sm mb-4" hidden>
+        <h2 class="h6 card-header bg-white fw-bold mb-0">数字彩历史号码查询</h2>
+        <div class="card-body">
+            <form id="numbers-search-form">
+                <p class="small text-muted mb-3">在上方设置的统计期数内查询。数字位留空可匹配任意数字，星期不选则查询所有日期。</p>
+                <fieldset class="mb-3">
+                    <legend class="h6">号码选择</legend>
+                    <div class="d-flex flex-wrap gap-2">
+                        {% for position in range(1, 5) %}
+                        <div>
+                            <label class="form-label small" for="numbers-search-digit-{{ position }}">第 {{ position }} 位</label>
+                            <input id="numbers-search-digit-{{ position }}" name="digit" type="text" inputmode="numeric"
+                                   pattern="[0-9]" maxlength="1" title="请输入一位数字或留空"
+                                   class="form-control form-control-sm text-center" style="width: 4rem;">
+                        </div>
+                        {% endfor %}
+                    </div>
+                </fieldset>
+                <fieldset class="mb-3">
+                    <legend class="h6">开奖星期</legend>
+                    {% for day in ['周一', '周二', '周三', '周四', '周五', '周六', '周日'] %}
+                    <label class="form-check form-check-inline">
+                        <input type="checkbox" name="weekday" value="{{ loop.index0 }}" class="form-check-input"> {{ day }}
+                    </label>
+                    {% endfor %}
+                </fieldset>
+                <button type="submit" class="btn btn-sm btn-primary">查询</button>
+            </form>
+            <p id="numbers-search-status" class="small text-muted mt-3 mb-2" role="status"></p>
+            <div class="table-responsive" id="numbers-search-results" hidden>
+                <table class="table table-sm mb-2">
+                    <thead class="table-light">
+                        <tr><th scope="col">期号</th><th scope="col">开奖日期</th><th scope="col">星期</th><th scope="col">开奖号码</th></tr>
+                    </thead>
+                    <tbody id="numbers-search-rows"></tbody>
+                </table>
+                <div id="numbers-search-pagination" hidden>
+                    <button id="numbers-search-prev" type="button" class="btn btn-sm btn-outline-secondary">上一页</button>
+                    <span id="numbers-search-page" class="small"></span>
+                    <button id="numbers-search-next" type="button" class="btn btn-sm btn-outline-secondary">下一页</button>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- 近期开奖记录 -->
+    <div class="card shadow-sm">
+        <div class="card-header bg-white fw-bold">📜 近期开奖明细（当前彩种独立数据表）</div>
+        <div class="card-body p-0">
+            <table class="table table-striped mb-0">
+                <thead class="table-light">
+                    <tr>
+                        <th>期号</th><th>开奖日期</th><th id="recent-main-label">主号码</th><th id="recent-bonus-label">特别号</th><th>和值</th><th>奇偶比</th><th>大小比</th><th>跨度</th><th id='recent-carryover-header' hidden>滚存奖金</th>
+                    </tr>
+                </thead>
+                <tbody id="recent-draws-tbody"></tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<script>
+function esc(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+let requestVersion = 0;
+const windowInput = document.getElementById('window-input');
+const windowHint = document.getElementById('metrics-window-hint');
+let requestedWindow = windowInput.value;
+
+document.getElementById('metrics-window-form').addEventListener('submit', event => {
+    event.preventDefault();
+    requestedWindow = windowInput.value.replace(/^0+/, '');
+    loadAll(true);
+});
+
+let currentType = "{{ loto_types[0].code if loto_types else 'LOTO6' }}";
+
+const searchSection = document.getElementById('numbers-search-section');
+const searchForm = document.getElementById('numbers-search-form');
+const searchStatus = document.getElementById('numbers-search-status');
+const searchResults = document.getElementById('numbers-search-results');
+const searchPagination = document.getElementById('numbers-search-pagination');
+const searchPrev = document.getElementById('numbers-search-prev');
+const searchNext = document.getElementById('numbers-search-next');
+const weekdayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+let searchFilters = null;
+let searchPage = 1;
+let searchVersion = 0;
+
+searchForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const formData = new FormData(searchForm);
+    searchFilters = {
+        pattern: formData.getAll('digit').map(digit => digit || '.').join(''),
+        weekdays: formData.getAll('weekday')
+    };
+    loadNumbersSearch(1);
+});
+searchPrev.addEventListener('click', () => loadNumbersSearch(searchPage - 1));
+searchNext.addEventListener('click', () => loadNumbersSearch(searchPage + 1));
+
+function updateNumbersSearch() {
+    searchSection.hidden = currentType !== 'NUMBER3' && currentType !== 'NUMBER4';
+    const fourth = document.getElementById('numbers-search-digit-4');
+    fourth.disabled = currentType !== 'NUMBER4';
+    fourth.parentElement.hidden = fourth.disabled;
+    if (!searchSection.hidden && searchFilters) loadNumbersSearch(1);
+}
+
+async function loadNumbersSearch(page) {
+    const version = ++searchVersion;
+    const params = new URLSearchParams({
+        type: currentType, window: requestedWindow, pattern: searchFilters.pattern, page
+    });
+    searchFilters.weekdays.forEach(day => params.append('weekday', day));
+    searchStatus.textContent = '查询中…';
+    searchResults.hidden = true;
+    try {
+        const response = await fetch('/api/loto/numbers-search?' + params);
+        const data = await response.json();
+        if (version !== searchVersion) return;
+        if (!response.ok) {
+            searchStatus.textContent = data.error || '查询失败，请稍后重试';
+            return;
+        }
+        if (!data.sample_draws) {
+            searchStatus.textContent = '当前彩种暂无开奖记录';
+            return;
+        }
+        searchStatus.textContent = `在 ${data.sample_draws} 期中找到 ${data.match_count} 期（${data.sample_start_date} 至 ${data.sample_end_date}）`;
+        if (!data.match_count) return;
+        document.getElementById('numbers-search-rows').innerHTML = data.rows.map(row => `<tr><td>${esc(row.draw_no)}</td><td>${esc(row.draw_date)}</td><td>${esc(weekdayNames[row.weekday])}</td><td><strong>${esc(row.numbers)}</strong></td></tr>`).join('');
+        searchPage = data.page;
+        searchPagination.hidden = data.page_count <= 1;
+        searchPrev.disabled = searchPage <= 1;
+        searchNext.disabled = searchPage >= data.page_count;
+        document.getElementById('numbers-search-page').textContent = `第 ${searchPage} / ${data.page_count} 页`;
+        searchResults.hidden = false;
+    } catch {
+        if (version === searchVersion) searchStatus.textContent = '查询失败，请稍后重试';
+    }
+}
+
+function selectLotoType(code, btn) {
+    document.querySelectorAll('#loto-type-group button').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    if (currentType !== code) {
+        searchVersion++;
+        searchFilters = null;
+        searchForm.reset();
+        searchStatus.textContent = '';
+        searchResults.hidden = true;
+    }
+    currentType = code;
+    loadAll();
+}
+
+function loadAll(refresh = false) {
+    const version = ++requestVersion;
+    const win = requestedWindow;
+    windowHint.textContent = '';
+    updateNumbersSearch();
+    fetch(`/api/loto/latest?type=${currentType}&limit=10`).then(r => r.json()).then(data => {if(version === requestVersion) renderLatestAndRecent(data);}).catch(() => {if(version === requestVersion) document.getElementById("latest-draw-box").textContent="加载失败";});
+    fetch(`/api/loto/metrics?type=${currentType}&window=${encodeURIComponent(win)}&refresh=${refresh ? 1 : 0}`).then(r => r.json()).then(data => {if(version === requestVersion) renderMetrics(data);}).catch(() => {if(version === requestVersion) document.getElementById("metrics-summary-row").textContent="指标加载失败";});
+}
+
+// 每个奖级的中奖组合数与等可能的全部投注组合数。
+const lotoPrizeOdds = {
+    SSQ: { total: 17721088, winning: [1, 15, 162, 7695, 137475, 1043640] },
+    LOTO6: { total: 6096454, winning: [1, 6, 216, 9990, 155400] },
+    LOTO7: { total: 10295472, winning: [1, 14, 196, 9135, 142100, 242550] },
+    MINILOTO: { total: 169911, winning: [1, 5, 125, 3250] }
+};
+const oddsNumberFormat = new Intl.NumberFormat('en-US');
+
+function prizeOdds(type, rank, numbers) {
+    const label = String(rank ?? '').normalize('NFKC').replace(/\s+/g, '');
+    const loto = lotoPrizeOdds[type];
+    if (loto) {
+        if (type === "SSQ" && label === "福运奖") return [877500, loto.total];
+        const aliases = ["一", "二", "三", "四", "五", "六"];
+        const match = /^([1-6])等$/.exec(label);
+        const rankIndex = match ? Number(match[1]) - 1 : aliases.indexOf(label.replace(/等奖$/, ""));
+        const winning = loto.winning[rankIndex];
+        return winning ? [winning, loto.total] : null;
+    }
+
+    if (type !== 'NUMBER3' && type !== 'NUMBER4') return null;
+    const digitCount = type === 'NUMBER3' ? 3 : 4;
+    const total = 10 ** digitCount;
+    if (label === 'ストレート') return [1, total];
+    if (label === 'ミニ') return digitCount === 3 ? [1, 100] : null;
+    if (!['ボックス', 'セット(ストレート)', 'セット(ボックス)'].includes(label)) return null;
+    if (!Array.isArray(numbers) || numbers.length !== digitCount ||
+        !numbers.every(n => Number.isInteger(n) && n >= 0 && n <= 9)) return null;
+
+    const counts = new Map();
+    for (const digit of numbers) {
+        counts.set(digit, (counts.get(digit) ?? 0) + 1);
+    }
+    // 全相同的号码不能购买组选或组合投注。
+    if (counts.size === 1) return null;
+    const factorial = [1, 1, 2, 6, 24];
+    const permutations = factorial[digitCount] /
+        Array.from(counts.values()).reduce((product, count) => product * factorial[count], 1);
+    if (label === 'セット(ストレート)') return [1, total];
+    return [label === 'ボックス' ? permutations : permutations - 1, total];
+}
+
+function formatPrizeOdds(odds) {
+    return odds ? odds.map(value => oddsNumberFormat.format(value)).join(' / ') : '—';
+}
+
+const prizeRankNames = {
+    'ストレート': '直选',
+    'ボックス': '组选',
+    'セット(ストレート)': '组合投注（直选）',
+    'セット(ボックス)': '组合投注（组选）',
+    'ミニ': '末两位'
+};
+
+function displayPrizeRank(rank) {
+    const label = String(rank ?? '').normalize('NFKC').replace(/\s+/g, '');
+    return prizeRankNames[label] ?? rank;
+}
+
+function displayPrizeValue(value) {
+    if (value === '該当なし') return '无人中奖';
+    return String(value ?? '—').replace(/([0-9,]+)口$/, '$1注').replace(/円$/, '日元');
+}
+
+function renderLatestPrize(latest) {
+    const prizeBox = document.getElementById('latest-prize-box');
+    if (!latest) {
+        prizeBox.innerHTML = '<div class="p-3 text-muted">暂无中奖信息</div>';
+        return;
+    }
+
+    let prizes = latest.prize_info || [];
+    const isSsq = latest.loto_type === "SSQ";
+    if (isSsq) {
+        const published = new Map(prizes.map(item => [item.rank, item]));
+        const ranks = ["一等奖", "二等奖", "三等奖", "四等奖", "五等奖", "六等奖"];
+        prizes = ranks.map(rank => published.get(rank) || {rank});
+        prizes.push(...[...published.values()].filter(item => !ranks.includes(item.rank)));
+    }
+    if (!prizes.length) {
+        prizeBox.innerHTML = '<div class="p-3 text-muted">第 ' + esc(latest.draw_no) + ' 期暂未收录中奖注数与奖金明细</div>';
+        return;
+    }
+
+    const rowsHtml = prizes.map((p, idx) => {
+        const badgeClass = idx === 0 ? 'bg-danger' : 'bg-secondary';
+        const odds = formatPrizeOdds(prizeOdds(latest.loto_type || currentType, p.rank, latest.main_numbers));
+        return `
+            <tr>
+                <td><span class="badge ${badgeClass}">${esc(displayPrizeRank(p.rank))}</span></td>
+                <td><strong>${esc(displayPrizeValue(p.winners))}</strong></td>
+                <td class="text-end fw-bold text-primary">${esc(displayPrizeValue(p.prize))}</td>
+                <td class="text-end text-nowrap">${odds}</td>
+            </tr>
+        `;
+    }).join('');
+
+    prizeBox.innerHTML = `
+        <table class="table table-sm table-hover mb-0">
+            <thead class="table-light">
+                <tr>
+                    <th scope="col">奖级 / 投注类型</th>
+                    <th scope="col">中奖注数</th>
+                    <th scope="col" class="text-end">单注奖金</th>
+                    <th scope="col" class="text-end text-nowrap">中奖概率</th>
+                </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+        </table>
+        ${isSsq ? '<p class="small text-muted px-3 py-2 mb-0">— 表示该奖级暂无已收录的开奖公告数据。</p>' : ""}
+    `;
+}
+
+function formatCarryover(value) {
+    return value == null ? '—' : new Intl.NumberFormat('ja-JP').format(value) + '日元';
+}
+
+function lotoNumberLabels(code) {
+    return code === "SSQ" ? ["红球", "蓝球"] : ["主号码", "特别号"];
+}
+
+function formatPrizePool(value) {
+    return value == null ? "—" : new Intl.NumberFormat("zh-CN").format(value) + " 元";
+}
+
+function renderLatestAndRecent(data) {
+    const box = document.getElementById('latest-draw-box');
+    const latest = data.latest;
+    const isLoto6 = currentType === "LOTO6";
+    const isLoto7 = currentType === "LOTO7";
+    const isSsq = currentType === "SSQ";
+    const splitMetrics = isLoto6 || isLoto7 || isSsq;
+    const showCarryover = isLoto6 || isLoto7 || isSsq;
+    const [mainLabel, bonusLabel] = lotoNumberLabels(currentType);
+    const formatNumber = n => isSsq ? String(n).padStart(2, "0") : n;
+    const poolLabel = isSsq ? "奖池余额" : "滚存奖金";
+    const formatPool = draw => isSsq ? formatPrizePool(draw.prize_pool_yuan) : formatCarryover(draw.carryover_yen);
+    const poolHeading = document.getElementById("recent-carryover-header");
+    poolHeading.hidden = !showCarryover;
+    poolHeading.textContent = poolLabel;
+    document.getElementById("recent-main-label").textContent = mainLabel;
+    document.getElementById("recent-bonus-label").textContent = bonusLabel;
+    const isNumbersGame = currentType === 'NUMBER3' || currentType === 'NUMBER4';
+
+    if (!latest) {
+        box.innerHTML = '<div class="text-muted">暂无开奖记录，请管理员在后台执行同步或录入。</div>';
+    } else {
+        const mainHtml = (latest.main_numbers || []).map(n => `<span class="ball ${isSsq ? "ball-red" : ""}">${esc(formatNumber(n))}</span>`).join('');
+        const bonusHtml = (latest.bonus_numbers || []).map(n => `<span class="ball ${isSsq ? "ball-blue" : "ball-bonus"}">${esc(formatNumber(n))}</span>`).join('');
+        const combinedStr = isNumbersGame ? `<span class="badge bg-dark fs-6 ms-2">${esc((latest.main_numbers || []).join(''))}</span>` : '';
+        const bonusNumbers = latest.bonus_numbers || [];
+        const midpoint = data.config?.bonus_mid_threshold ?? data.config?.mid_threshold;
+        const hasBonusMetrics = splitMetrics && bonusNumbers.length === (isLoto7 ? 2 : 1)
+            && bonusNumbers.every(Number.isInteger);
+        const bonusSum = hasBonusMetrics ? bonusNumbers.reduce((total, n) => total + n, 0) : "—";
+        const bonusSpan = hasBonusMetrics && isLoto7 ? Math.abs(bonusNumbers[0] - bonusNumbers[1]) : "—";
+        const bonusOdd = bonusNumbers.filter(n => n % 2 !== 0).length;
+        const bonusBig = bonusNumbers.filter(n => n > midpoint).length;
+        const bonusOddEven = hasBonusMetrics ? bonusOdd + ':' + (bonusNumbers.length - bonusOdd) : '—';
+        const bonusBigSmall = hasBonusMetrics && Number.isInteger(midpoint)
+            ? bonusBig + ':' + (bonusNumbers.length - bonusBig) : '—';
+        const mainMetrics = `
+            <div>和值：<strong>${esc(latest.sum_value)}</strong> | 跨度：<strong>${esc(latest.span_value)}</strong></div>
+            <div>奇偶比：<strong>${esc(latest.odd_even_ratio)}</strong> | 大小比：<strong>${esc(latest.big_small_ratio)}</strong></div>
+        `;
+        box.innerHTML = `
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+                <div>
+                    <div class="mb-2">
+                        <span class="badge bg-primary fs-6 me-2">第 ${esc(latest.draw_no)} 期</span>
+                        <span class="text-muted">开奖日期：${esc(latest.draw_date)}</span>
+                    </div>
+                    <div>
+                        <strong class="me-2">${isSsq ? "红球" : "开奖号码"}：</strong>${mainHtml}${combinedStr}
+                        ${bonusHtml ? `<strong class="ms-2 me-2">${bonusLabel}：</strong>${bonusHtml}` : ''}
+                    </div>
+                </div>
+                <div class="small text-muted text-end${splitMetrics ? " ms-auto" : ""}">
+                    ${showCarryover ? `<div class="${splitMetrics ? "mb-2" : ""}">${poolLabel} <strong>${formatPool(latest)}</strong></div>` : ""}
+                    ${splitMetrics ? `
+                        <div class="d-flex justify-content-end gap-2">
+                            <div>
+                                <div class="fw-bold text-body mb-1">${mainLabel}指标</div>
+                                ${mainMetrics}
+                            </div>
+                            <div class="ps-2 border-start">
+                                <div class="fw-bold text-body mb-1">${bonusLabel}指标</div>
+                                <div>和值：<strong>${esc(bonusSum)}</strong>${isLoto7 ? ` | 跨度：<strong>${esc(bonusSpan)}</strong>` : ""}</div>
+                                <div>奇偶比：<strong>${esc(bonusOddEven)}</strong> | 大小比：<strong>${esc(bonusBigSmall)}</strong></div>
+                            </div>
+                        </div>
+                    ` : mainMetrics}
+                </div>
+            </div>
+        `;
+    }
+
+    renderLatestPrize(latest);
+
+    const tbody = document.getElementById('recent-draws-tbody');
+    const rows = data.recent || [];
+    if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="${showCarryover ? 9 : 8}" class="text-center text-muted py-3">暂无数据</td></tr>`;
+        return;
+    }
+    tbody.innerHTML = rows.map(d => `
+        <tr>
+            <td><strong>${esc(d.draw_no)}</strong></td>
+            <td>${esc(d.draw_date)}</td>
+            <td>${esc(isNumbersGame ? (d.main_numbers || []).join('') : (d.main_numbers || []).map(formatNumber).join(', '))}</td>
+            <td>${esc((d.bonus_numbers || []).map(formatNumber).join(', ') || '-')}</td>
+            <td>${esc(d.sum_value)}</td>
+            <td>${esc(d.odd_even_ratio)}</td>
+            <td>${esc(d.big_small_ratio)}</td>
+            <td>${esc(d.span_value)}</td>
+            ${showCarryover ? `<td>${formatPool(d)}</td>` : ""}
+        </tr>
+    `).join('');
+}
+
+function renderDigitPositionRanking(target, period) {
+    if (!period?.sample_draws) {
+        target.textContent = '暂无数据';
+        return;
+    }
+    const {positions, sample_draws, start_date, end_date} = period;
+    const headers = positions.map((_, position) => `<th scope="col">第 ${position + 1} 位</th>`).join('');
+    const rows = positions[0].map((_, rank) => {
+        const digits = positions.map(entries => {
+            const {digit, count} = entries[rank];
+            return `<td><strong>${esc(digit)}</strong>(${esc(count)}次)</td>`;
+        }).join('');
+        return `<tr><th scope="row">${rank + 1}</th>${digits}</tr>`;
+    }).join('');
+    target.innerHTML = `<p class="small text-muted mb-2">${esc(sample_draws)} 期 · ${esc(start_date)} 至 ${esc(end_date)}</p><div class="table-responsive"><table class="table table-sm mb-0 text-nowrap"><thead class="table-light"><tr><th scope="col">排名</th>${headers}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function renderLotoFrequencyRanking(metrics) {
+    const supported = metrics.consecutive_pair_dist != null;
+    document.getElementById('loto-frequency-section').hidden = !supported;
+    if (!supported) return;
+    const [mainLabel, bonusLabel] = lotoNumberLabels(metrics.loto_type);
+    document.getElementById("loto-frequency-title").textContent = mainLabel + "与" + bonusLabel + "出现次数排行榜";
+    document.querySelectorAll("[data-frequency-label]").forEach(header => {
+        header.textContent = header.dataset.frequencyLabel === "main" ? mainLabel : bonusLabel;
+    });
+    document.getElementById('loto-frequency-scope').textContent = metrics.sample_draws
+        ? `共 ${metrics.sample_draws} 期（${metrics.sample_start_date} 至 ${metrics.sample_end_date}）。${mainLabel}和${bonusLabel}分别排名，同次数并列。`
+        : '暂无开奖样本';
+    for (const [key, direction] of [['most', -1], ['least', 1]]) {
+        const rankEntries = entries => {
+            const sorted = [...entries].sort((a, b) => direction * (a.count - b.count) || a.number - b.number);
+            let rank = 0;
+            return sorted.map((entry, index) => {
+                if (!index || entry.count !== sorted[index - 1].count) rank = index + 1;
+                return {...entry, rank};
+            });
+        };
+        const main = rankEntries(metrics.number_stats);
+        const bonus = rankEntries(metrics.bonus_number_counts);
+        document.getElementById('loto-frequency-' + key).innerHTML = main.map((entry, index) => {
+            const special = bonus[index];
+            return `<tr><td>${entry.rank}</td><td>${esc(entry.number)}</td><td class="text-nowrap">${esc(entry.count)} 次</td>${special ? `<td class="border-start">${special.rank}</td><td>${esc(special.number)}</td><td class="text-nowrap">${esc(special.count)} 次</td>` : '<td colspan="3" class="border-start"></td>'}</tr>`;
+        }).join('') || '<tr><td colspan="6" class="text-muted">暂无数据</td></tr>';
+    }
+}
+
+function renderAppearanceStreaks(metrics, isLoto) {
+    const mainPanel = document.getElementById('appearance-main-panel');
+    const bonusPanel = document.getElementById('appearance-bonus-panel');
+    mainPanel.classList.toggle('col-lg-6', isLoto);
+    bonusPanel.classList.toggle('col-lg-6', isLoto);
+    bonusPanel.hidden = !isLoto;
+    const [mainLabel, bonusLabel] = lotoNumberLabels(metrics.loto_type);
+    document.getElementById('appearance-main-heading').textContent = isLoto ? mainLabel : '数字';
+    document.getElementById('appearance-bonus-heading').textContent = bonusLabel;
+    document.getElementById('appearance-scope').textContent =
+        '按全部已收录的开奖记录统计连续期数。当前值从最新一期往前数。' +
+        (isLoto ? `缺少${bonusLabel}的记录会中断${bonusLabel}的连续统计。` : '数字在任意位置出现均计为该期出现。');
+
+    const renderRows = (key, rows) => {
+        document.getElementById('appearance-' + key + '-rows').innerHTML = (rows || []).map(row =>
+            `<tr><th scope="row">${esc(row.number)}</th><td>${esc(row.missing_draws ?? "—")}</td><td>${esc(row.appearance_streak ?? "—")}</td><td>${esc(row.longest_missing_draws)}</td><td>${esc(row.longest_appearance_streak)}</td></tr>`
+        ).join('') || '<tr><td colspan="5" class="text-muted">暂无数据</td></tr>';
+    };
+    renderRows('main', metrics.number_stats);
+    if (isLoto) renderRows('bonus', metrics.bonus_number_streaks);
+}
+
+function renderDrawPatterns(m) {
+    renderLotoFrequencyRanking(m);
+    const rankings = m.digit_position_rankings;
+    document.getElementById('digit-position-section').hidden = rankings == null;
+    if (rankings != null) {
+        renderDigitPositionRanking(document.getElementById('digit-position-sample'), rankings.sample);
+        renderDigitPositionRanking(document.getElementById('digit-position-history'), rankings.all_time);
+    }
+    const isLoto = m.consecutive_pair_dist != null;
+    renderAppearanceStreaks(m, isLoto);
+
+    const repeats = m.digit_repeat_dist;
+    document.getElementById('numbers-patterns').hidden = repeats == null;
+    if (repeats != null) {
+        const categories = m.loto_type === 'NUMBER3'
+            ? [['1-1-1', '全不同', '123'], ['2-1', '两同号', '112'], ['3', '三同号（全相同）', '111']]
+            : [['1-1-1-1', '全不同', '1234'], ['2-1-1', '一对', '1123'], ['2-2', '两对', '1122'],
+               ['3-1', '三同号', '1112'], ['4', '四同号（全相同）', '1111']];
+        document.getElementById('digit-repeat-box').innerHTML = m.sample_draws ? categories.map(([pattern, label, example]) => {
+            const count = repeats[pattern] ?? 0;
+            const percent = (100 * count / m.sample_draws).toFixed(1);
+            return `<div class="d-flex flex-wrap justify-content-between gap-2 border-bottom py-1"><span>${label} <span class="text-muted">如 ${example}</span></span><strong>${esc(count)} 期（${esc(percent)}%）</strong></div>`;
+        }).join('') : '暂无数据';
+    }
+
+    const orders = m.digit_order_dist;
+    document.getElementById('numbers-order').hidden = orders == null;
+    if (orders != null) {
+        const categories = [['ascending', '由小到大'], ['descending', '由大到小'], ['other', '其他']];
+        document.getElementById('digit-order-box').innerHTML = m.sample_draws ? categories.map(([order, label]) => {
+            const count = orders[order] ?? 0;
+            const percent = (100 * count / m.sample_draws).toFixed(1);
+            return `<div class="d-flex justify-content-between border-bottom py-1"><span>${label}</span><strong>${esc(count)} 期（${esc(percent)}%）</strong></div>`;
+        }).join('') : '暂无数据';
+    }
+
+    document.getElementById('loto-patterns').hidden = !isLoto;
+    if (!isLoto) return;
+
+    const distributionRow = unit => ([count, periods]) =>
+        `<div class="d-flex justify-content-between gap-2 border-bottom py-1"><span>${esc(count)} ${unit}</span><strong>${esc(periods)} 期</strong></div>`;
+    const labels = lotoNumberLabels(m.loto_type);
+    const bonusPairs = m.bonus_consecutive_pair_dist;
+    renderMetricColumns('consecutive-pairs-box', Object.entries(m.consecutive_pair_dist),
+        Object.entries(bonusPairs || {}), bonusPairs != null, distributionRow('对'), labels);
+
+    const overlap = Object.entries(m.previous_overlap_dist || {});
+    const bonusOverlap = Object.entries(m.bonus_previous_overlap_dist || {});
+    const showBonusOverlap = m.bonus_previous_overlap_dist != null;
+    const comparablePeriods = entries => entries.reduce((total, [, count]) => total + count, 0);
+    document.getElementById('overlap-scope').textContent = showBonusOverlap
+        ? `样本 ${m.sample_draws} 期，${labels[0]}可比较 ${comparablePeriods(overlap)} 期，${labels[1]}可比较 ${comparablePeriods(bonusOverlap)} 期。`
+        : `样本中 ${comparablePeriods(overlap)} / ${m.sample_draws} 期有上期记录，按${labels[0]}比较。`;
+    renderMetricColumns('previous-overlap-box', overlap, bonusOverlap, showBonusOverlap, distributionRow('个'), labels);
+}
+
+function renderMetricColumns(targetId, main, bonus, showBonus, renderRow, [mainLabel, bonusLabel]) {
+    const renderRows = entries => (entries || []).map(renderRow).join('') || '<div class="small text-muted">暂无数据</div>';
+    const mainRows = renderRows(main);
+    document.getElementById(targetId).innerHTML = showBonus ? `
+        <div class="row g-2">
+            <div class="col-6">
+                <div class="small fw-bold mb-2">${mainLabel}</div>
+                ${mainRows}
+            </div>
+            <div class="col-6 border-start ps-2">
+                <div class="small fw-bold mb-2">${bonusLabel}</div>
+                ${renderRows(bonus)}
+            </div>
+        </div>` : mainRows;
+}
+
+function renderMetrics(m) {
+    renderDrawPatterns(m);
+    const s = m.sum_stats || {};
+    const avgOddEven = m.avg_odd_even?.join(' : ') ?? '—';
+    const avgBigSmall = m.avg_big_small?.join(' : ') ?? '—';
+    const showBonus = m.consecutive_pair_dist != null;
+    const labels = lotoNumberLabels(m.loto_type);
+    const [mainLabel, bonusLabel] = labels;
+    const bonus = m.bonus_summary;
+    const bonusCoverage = showBonus && m.sample_draws && (bonus?.sample_draws ?? 0) < m.sample_draws
+        ? `<div class="small text-muted">${bonusLabel}有效样本 ${esc(bonus?.sample_draws ?? 0)} 期</div>` : '';
+    const bonusSumRange = bonus
+        ? `<div class="small text-muted">${bonusLabel}区间 ${esc(bonus.min_sum)} ~ ${esc(bonus.max_sum)}</div>` : '';
+    windowHint.textContent = m.available_draws
+        ? (Number(requestedWindow) > m.available_draws
+            ? '已按全部 ' + m.available_draws + ' 期统计'
+            : '可用 ' + m.available_draws + ' 期')
+        : '暂无可用开奖数据';
+    const samplePeriod = m.sample_start_date && m.sample_end_date
+        ? esc(m.sample_start_date) + ' 至 ' + esc(m.sample_end_date)
+        : '暂无样本';
+    document.getElementById('metrics-summary-row').innerHTML = `
+        <div class="col-md-3"><div class="card shadow-sm p-3"><div class="text-muted small">统计样本期数</div><div class="fs-4 fw-bold">${esc(m.sample_draws)} 期</div><div class="small text-muted">${samplePeriod}</div></div></div>
+        <div class="col-md-3"><div class="card shadow-sm p-3"><div class="text-muted small">平均和值</div>
+            <div class="fs-5 fw-bold">${showBonus ? mainLabel + " " : ""}${esc(s.avg ?? 0)}</div>
+            <div class="small text-muted">区间 ${esc(s.min ?? 0)} ~ ${esc(s.max ?? 0)}</div>
+            ${showBonus ? `<div class="fs-5 fw-bold mt-2">${bonusLabel} ${esc(bonus?.avg_sum ?? "—")}</div>${bonusSumRange}${bonusCoverage}` : ""}
+        </div></div>
+        <div class="col-md-3"><div class="card shadow-sm p-3"><div class="text-muted small">平均跨度</div>
+            <div class="fs-5 fw-bold">${showBonus ? mainLabel + " " : ""}${esc(s.avg_span ?? 0)}</div>
+            ${m.loto_type === "LOTO7" ? `<div class="fs-5 fw-bold mt-2">${bonusLabel} ${esc(bonus?.avg_span ?? "—")}</div>` : ""}
+        </div></div>
+        <div class="col-md-3"><div class="card shadow-sm p-3"><div class="text-muted small">样本每期平均个数</div>
+            ${showBonus ? `<div class="small text-muted mt-1">${mainLabel}</div>` : ""}
+            <div class="small fw-bold">奇 : 偶 ${esc(avgOddEven)}</div><div class="small fw-bold">大 : 小 ${esc(avgBigSmall)}</div>
+            ${showBonus ? `<div class="small text-muted mt-2">${bonusLabel}</div><div class="small fw-bold">奇 : 偶 ${esc(bonus?.avg_odd_even.join(" : ") ?? "—")}</div><div class="small fw-bold">大 : 小 ${esc(bonus?.avg_big_small.join(" : ") ?? "—")}</div>` : ""}
+        </div></div>
+    `;
+
+    renderMetricColumns('hot-box', m.hot_numbers, m.bonus_hot_numbers, showBonus, x =>
+        `<div class="mb-1"><span class="badge bg-danger me-1">${esc(x.number)}</span><span class="small">${esc(x.count)} 次（${esc(x.frequency_pct)}%）</span></div>`, labels
+    );
+
+    renderMetricColumns('cold-box', m.cold_numbers, m.bonus_cold_numbers, showBonus, x =>
+        `<div class="mb-1"><span class="badge bg-info text-dark me-1">${esc(x.number)}</span><span class="small">遗漏 ${esc(x.missing_draws)} 期（出现 ${esc(x.count)} 次）</span></div>`, labels
+    );
+
+    const distributionRow = ([ratio, periods]) =>
+        `<div class="d-flex justify-content-between gap-2 border-bottom py-1"><span>比例 ${esc(ratio)}</span><strong>${esc(periods)} 期</strong></div>`;
+    renderMetricColumns('odd-even-box', Object.entries(m.odd_even_dist || {}),
+        Object.entries(bonus?.odd_even_dist || {}), showBonus, distributionRow, labels);
+
+    document.getElementById("big-small-threshold").textContent = showBonus && Number.isInteger(m.mid_threshold)
+        ? (m.loto_type === "SSQ"
+            ? `（红球大号 > ${m.mid_threshold}，蓝球大号 > ${m.bonus_mid_threshold}）`
+            : `（大号 > ${m.mid_threshold}，小号 ≤ ${m.mid_threshold}）`) : "";
+    renderMetricColumns('big-small-box', Object.entries(m.big_small_dist || {}),
+        Object.entries(bonus?.big_small_dist || {}), showBonus, distributionRow, labels);
+}
+
+document.addEventListener('DOMContentLoaded', () => loadAll());
+</script>
+</body>
+</html>

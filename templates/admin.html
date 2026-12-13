@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta name="csrf-token" content="{{ csrf_token }}">
+    <meta charset="UTF-8">
+    <title>彩票开奖管理后台</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+<nav class="navbar navbar-dark bg-dark px-4">
+    <a class="navbar-brand fw-bold" href="/admin/loto">⚙️ 彩票开奖管理</a>
+    <div class="d-flex align-items-center gap-3">
+        <span class="text-white small">管理员：{{ username }}</span>
+        <a href="/" class="btn btn-sm btn-outline-light">返回主页面</a>
+        <form action="/logout" method="POST"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-sm btn-outline-light">退出</button></form>
+    </div>
+</nav>
+
+<div class="container my-4">
+    <!-- 1. 彩票类型分表同步状态 -->
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h4 class="mb-0">🎲 彩票数据更新（一种彩票类型一张独立表）</h4>
+        <button class="btn btn-outline-primary btn-sm" onclick="syncAllLotos()">🔄 一键更新全部彩种（只抓缺失）</button>
+    </div>
+
+    <div class="row g-3 mb-4">
+        {% for t in loto_types %}
+        {% set st = table_stats[t.code] %}
+        {% set sp = sync_status[t.code] %}
+        {% set pct = ((sp.current_index / sp.total_count) * 100) | round(0) | int if sp and sp.total_count > 0 else 0 %}
+        <div class="col-md-4">
+            <div class="card shadow-sm h-100">
+                <div class="card-body d-flex flex-column justify-content-between">
+                    <div>
+                        <div class="d-flex justify-content-between align-items-center mb-1">
+                            <h5 class="card-title mb-0">{{ loto_display_names[t.code] }}</h5>
+                            <span id="sync-badge-{{ t.code }}" class="badge {% if sp and sp.status == 'RUNNING' %}bg-info text-dark{% elif sp and sp.status == 'SUCCESS' %}bg-success{% elif sp and sp.status == 'FAILED' %}bg-danger{% else %}bg-secondary{% endif %}">
+                                {{ sync_status_names.get(sp.status if sp else "IDLE", "未知状态") }}
+                            </span>
+                        </div>
+                        <p class="small text-muted mb-1">独立数据表：<code>{{ st.table_name }}</code></p>
+                        <p class="small mb-1">
+                            已存期数：<strong class="text-primary" id="stat-count-{{ t.code }}">{{ st.count }}</strong> 期 |
+                            最新期号：<strong id="stat-latest-{{ t.code }}">{{ st.latest_draw_no }}</strong>
+                        </p>
+                        <p class="small text-muted mb-3">最近更新：{{ st.last_update }}</p>
+                    </div>
+
+                    <div>
+                        <div class="d-flex gap-2 mb-2">
+                            <button class="btn btn-primary btn-sm flex-grow-1" id="btn-sync-{{ t.code }}" onclick="syncLoto('{{ t.code }}', 'incremental')">
+                                🔄 更新最新期号（只抓缺失）
+                            </button>
+                            <button class="btn btn-outline-secondary btn-sm" id="btn-inc-{{ t.code }}" onclick="syncLoto('{{ t.code }}', 'from_first')" title="从第1期扫描，补齐遗漏期号及历史记录的缺失字段">
+                                全量补漏
+                            </button>
+                        </div>
+
+                        <!-- 实时进度条区域 -->
+                        <div class="mb-2">
+                            <div class="d-flex justify-content-between small mb-1">
+                                <span id="sync-stage-{{ t.code }}" class="text-truncate" style="max-width: 60%;">
+                                    当前项：{{ sp.current_item if sp and sp.current_item else '就绪' }}
+                                </span>
+                                <span id="sync-pct-{{ t.code }}" class="fw-bold">
+                                    {% if sp and sp.total_count > 0 %}
+                                        {{ pct }}% ({{ sp.current_index }}/{{ sp.total_count }})
+                                    {% else %}
+                                        0%
+                                    {% endif %}
+                                </span>
+                            </div>
+                            <div class="progress" style="height: 10px;">
+                                <div id="sync-bar-{{ t.code }}"
+                                     class="progress-bar progress-bar-striped {% if sp and sp.status == 'RUNNING' %}progress-bar-animated bg-info{% elif sp and sp.status == 'SUCCESS' %}bg-success{% elif sp and sp.status == 'FAILED' %}bg-danger{% endif %}"
+                                     role="progressbar"
+                                     style="width: {{ pct }}%;">
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="small text-secondary" id="sync-msg-{{ t.code }}">
+                            {{ sp.message if sp and sp.message else '就绪' }}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+
+    <!-- 2. 手动录入 / 补录单期开奖 -->
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-white fw-bold">✍️ 手动录入 / 补录开奖结果</div>
+        <div class="card-body">
+            <form id="add-draw-form" class="row g-2">
+                <div class="col-md-2">
+                    <select name="loto_type" class="form-select form-select-sm">
+                        {% for t in loto_types %}
+                        <option value="{{ t.code }}">{{ loto_display_names[t.code] }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="col-md-2"><input type="text" name="draw_no" class="form-control form-control-sm" placeholder="期号 如 1 或 2050" required></div>
+                <div class="col-md-2"><input type="date" name="draw_date" class="form-control form-control-sm" required></div>
+                <div class="col-md-3"><input type="text" name="main_numbers" class="form-control form-control-sm" placeholder="乐透号码用逗号分隔，数字彩直接填如 123" required></div>
+                <div class="col-md-2"><input type="text" name="bonus_numbers" class="form-control form-control-sm" placeholder="特别号（数字彩留空）"></div>
+                <div id="carryover-field" class="col-12" hidden>
+                    <label for="carryover-yen" class="form-label small mb-1">滚存奖金（日元，可选）</label>
+                    <input id="carryover-yen" type="text" inputmode="numeric" pattern="[0-9]{1,16}"
+                           maxlength="16" name="carryover_yen" class="form-control form-control-sm" disabled>
+                </div>
+                <div id="prize-pool-field" class="col-12" hidden>
+                    <label for="prize-pool-yuan" class="form-label small mb-1">双色球奖池余额（元，可选）</label>
+                    <input id="prize-pool-yuan" type="text" inputmode="numeric" pattern="[0-9]{1,16}"
+                           maxlength="16" name="prize_pool_yuan" class="form-control form-control-sm" disabled>
+                </div>
+                <div class="col-12"><textarea name="prize_info" class="form-control" placeholder='奖金明细（可选），例如 [{"rank":"1等","winners":"0注","prize":"无人中奖"}]'></textarea></div>
+                <div class="col-md-1"><button type="submit" class="btn btn-success btn-sm w-100">保存</button></div>
+            </form>
+        </div>
+    </div>
+
+    <!-- 3. 数据库维护与用户管理 -->
+    <div class="card shadow-sm mb-4">
+        <div class="card-header bg-white fw-bold">💾 数据库维护</div>
+        <div class="card-body d-flex gap-2">
+            <a href="/admin/download-db" class="btn btn-sm btn-outline-primary">📥 下载数据库备份</a>
+            <button class="btn btn-sm btn-outline-secondary" onclick="vacuumDb()">🧹 整理数据库</button>
+        </div>
+    </div>
+
+    <div class="card shadow-sm">
+        <div class="card-header bg-white fw-bold">👤 用户管理</div>
+        <div class="card-body">
+            <form action="/admin/users/add" method="POST" class="d-flex gap-2 mb-3"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="text" name="username" class="form-control form-control-sm" placeholder="用户名" required style="max-width:180px;">
+                <input type="password" name="password" class="form-control form-control-sm" placeholder="密码（至少12位）" minlength="12" required style="max-width:180px;">
+                <select name="role" class="form-select form-select-sm" style="max-width:150px;">
+                    <option value="user">普通用户</option>
+                    <option value="admin">管理员</option>
+                </select>
+                <button type="submit" class="btn btn-sm btn-primary">添加用户</button>
+            </form>
+            <table class="table table-sm table-bordered mb-0">
+                <thead><tr><th>编号</th><th>用户名</th><th>角色</th><th>操作</th></tr></thead>
+                <tbody>
+                {% for u in users %}
+                    <tr>
+                        <td>{{ u.id }}</td><td>{{ u.username }}</td><td>{{ role_names.get(u.role, "未知角色") }}</td>
+                        <td>
+                            {% if u.username != 'admin' %}
+                            <form action="/admin/users/delete/{{ u.id }}" method="POST" style="display:inline;"><input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                <button class="btn btn-sm btn-danger py-0" onclick="return confirm('确定删除用户？')">删除</button>
+                            </form>
+                            {% else %}-{% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<script>
+const syncStatusNames = {{ sync_status_names | tojson }};
+let timer = null;
+let wasRunning = false;
+
+function setButtonsDisabled(code, disabled) {
+    const btnSync = document.getElementById(`btn-sync-${code}`);
+    const btnInc = document.getElementById(`btn-inc-${code}`);
+    if (btnSync) btnSync.disabled = disabled;
+    if (btnInc) btnInc.disabled = disabled;
+}
+
+function syncLoto(code, mode = 'incremental') {
+    setButtonsDisabled(code, true);
+    fetch(`/admin/loto/sync/${code}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name=csrf-token]').content },
+        body: JSON.stringify({ mode: mode })
+    })
+    .then(r => r.json())
+    .then(d => {
+        const msgEl = document.getElementById(`sync-msg-${code}`);
+        if (msgEl) msgEl.innerText = d.message;
+        wasRunning = true;
+        startPoll();
+    })
+    .catch(() => {
+        setButtonsDisabled(code, false);
+        alert('无法启动同步，请稍后重试');
+    });
+}
+
+function syncAllLotos() {
+    const codes = [{% for t in loto_types %}'{{ t.code }}'{% if not loop.last %}, {% endif %}{% endfor %}];
+    codes.forEach(code => syncLoto(code, 'incremental'));
+}
+
+function startPoll() {
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => {
+        fetch('/admin/loto/sync-status')
+            .then(r => r.json())
+            .then(map => {
+                let anyRunning = false;
+
+                Object.entries(map).forEach(([code, st]) => {
+                    const total = Number(st.total_count || 0);
+                    const cur = Number(st.current_index || 0);
+                    const pct = total > 0 ? Math.min(100, Math.round((cur / total) * 100)) : 0;
+
+                    const bar = document.getElementById(`sync-bar-${code}`);
+                    const pctEl = document.getElementById(`sync-pct-${code}`);
+                    const stageEl = document.getElementById(`sync-stage-${code}`);
+                    const msgEl = document.getElementById(`sync-msg-${code}`);
+                    const badgeEl = document.getElementById(`sync-badge-${code}`);
+                    const countEl = document.getElementById(`stat-count-${code}`);
+
+                    if (bar) {
+                        bar.style.width = `${pct}%`;
+                        bar.classList.remove('bg-info', 'bg-success', 'bg-danger', 'progress-bar-animated');
+                        if (st.status === 'RUNNING') {
+                            bar.classList.add('bg-info', 'progress-bar-animated');
+                        } else if (st.status === 'SUCCESS') {
+                            bar.classList.add('bg-success');
+                        } else if (st.status === 'FAILED') {
+                            bar.classList.add('bg-danger');
+                        }
+                    }
+
+                    if (badgeEl) {
+                        badgeEl.innerText = syncStatusNames[st.status || 'IDLE'] || '未知状态';
+                        badgeEl.className = 'badge ' + (
+                            st.status === 'RUNNING' ? 'bg-info text-dark' :
+                            st.status === 'SUCCESS' ? 'bg-success' :
+                            st.status === 'FAILED' ? 'bg-danger' : 'bg-secondary'
+                        );
+                    }
+
+                    if (pctEl) pctEl.innerText = total > 0 ? `${pct}% (${cur}/${total})` : '0%';
+                    if (stageEl) stageEl.innerText = `当前项：${st.current_item || '就绪'}`;
+                    if (msgEl) msgEl.innerText = st.message || '就绪';
+                    if (countEl && st.record_count !== undefined) countEl.innerText = st.record_count;
+
+                    if (st.status === 'RUNNING') {
+                        anyRunning = true;
+                        wasRunning = true;
+                        setButtonsDisabled(code, true);
+                    } else {
+                        setButtonsDisabled(code, false);
+                    }
+                });
+
+                if (!anyRunning) {
+                    clearInterval(timer);
+                    timer = null;
+                    if (wasRunning) {
+                        wasRunning = false;
+                        setTimeout(() => location.reload(), 600);
+                    }
+                }
+            });
+    }, 2000);
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    const initialRunning = [{% for t in loto_types %}{% if sync_status[t.code] and sync_status[t.code].status == 'RUNNING' %}'{{ t.code }}',{% endif %}{% endfor %}];
+    if (initialRunning.length > 0) {
+        wasRunning = true;
+        startPoll();
+    }
+});
+
+const addDrawForm = document.getElementById('add-draw-form');
+const carryoverTypes = {{ carryover_types | tojson }};
+function toggleCarryoverField() {
+    const supported = carryoverTypes.includes(addDrawForm.elements.loto_type.value);
+    document.getElementById('carryover-field').hidden = !supported;
+    addDrawForm.elements.carryover_yen.disabled = !supported;
+    const isSsq = addDrawForm.elements.loto_type.value === 'SSQ';
+    document.getElementById('prize-pool-field').hidden = !isSsq;
+    addDrawForm.elements.prize_pool_yuan.disabled = !isSsq;
+}
+addDrawForm.elements.loto_type.addEventListener('change', toggleCarryoverField);
+toggleCarryoverField();
+
+addDrawForm.addEventListener('submit', e => {
+    e.preventDefault();
+    const formData = new FormData(e.target);
+    const payload = Object.fromEntries(formData.entries());
+    fetch('/admin/loto/add-draw', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': document.querySelector('meta[name=csrf-token]').content },
+        body: JSON.stringify(payload)
+    }).then(r => r.json()).then(d => {
+        alert(d.message);
+        if (d.success) location.reload();
+    });
+});
+
+function vacuumDb() {
+    fetch('/admin/vacuum-db', { method: 'POST', headers: {'X-CSRF-Token': document.querySelector('meta[name=csrf-token]').content} })
+        .then(r => r.json())
+        .then(d => alert(d.message));
+}
+</script>
+</body>
+</html>
